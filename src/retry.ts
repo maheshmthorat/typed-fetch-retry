@@ -25,6 +25,10 @@ export function parseRetryAfter(value: string | null, now: number = Date.now()):
   // Header values from `Headers.get` are already trimmed of surrounding whitespace.
   if (!value) return undefined;
   if (/^\d+$/.test(value)) return Number(value) * 1000;
+  // HTTP-dates start with a weekday name. Anything else starting with a digit/sign
+  // ('1.5', '-3', ...) is invalid — reject it instead of letting Date.parse coerce it
+  // to a past date, which would (wrongly) mean "retry immediately" (0 ms).
+  if (!/^[a-z]/i.test(value)) return undefined;
   const time = Date.parse(value);
   return Number.isNaN(time) ? undefined : Math.max(0, time - now);
 }

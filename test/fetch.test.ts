@@ -96,6 +96,14 @@ describe('parseRetryAfter', () => {
     assert.equal(parseRetryAfter(''), undefined);
     assert.equal(parseRetryAfter('soon'), undefined);
   });
+
+  it('rejects invalid delta-seconds instead of coercing them to 0', () => {
+    // Date.parse would happily parse these as past dates (-> 0 = "retry now"); they must fall back.
+    assert.equal(parseRetryAfter('1.5'), undefined);
+    assert.equal(parseRetryAfter('-3'), undefined);
+    assert.equal(parseRetryAfter('2.0'), undefined);
+    assert.equal(parseRetryAfter('1e3'), undefined);
+  });
 });
 
 // ---------------------------------------------------------------- retry behaviour
@@ -136,6 +144,60 @@ describe('retries', () => {
     const data = await typedFetch<{ recovered: boolean }>(URL_, { retry: fast });
     assert.deepEqual(data, { recovered: true });
     assert.equal(calls.length, 3);
+  });
+
+  it('does not retry programming errors thrown by a custom fetch (only network TypeErrors)', async () => {
+    install(async () => {
+      throw new RangeError('bug in fetch implementation');
+    });
+    await assert.rejects(
+      typedFetch(URL_, { retry: { attempts: 3, baseDelay: 1, maxDelay: 5, jitter: 'none' } }),
+      (err: unknown) => {
+        assert.ok(err instanceof FetchError);
+        const e = err as FetchError;
+        assert.equal(e.status, 0);
+        assert.ok(e.cause instanceof RangeError);
+        return true;
+      },
+    );
+    assert.equal(calls.length, 1);
+  });
+
+  it('stream bodies are sent once with duplex and never retried (real 503 surfaces)', async () => {
+    install(async () => json({ error: 'busy' }, 503));
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('chunk'));
+        c.close();
+      },
+    });
+    await assert.rejects(
+      typedFetch(URL_, {
+        method: 'PUT',
+        body: stream,
+        retry: { attempts: 3, baseDelay: 1, maxDelay: 5, jitter: 'none' },
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof FetchError);
+        assert.equal((err as FetchError).status, 503);
+        return true;
+      },
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.init?.body, stream);
+    assert.equal((calls[0]?.init as unknown as { duplex?: string }).duplex, 'half');
+  });
+
+  it('falls back to normal backoff for an invalid Retry-After', async () => {
+    let n = 0;
+    const delays: number[] = [];
+    install(async () => (++n === 1 ? json({}, 503, { 'retry-after': '1.5' }) : json({ ok: true })));
+    await typedFetch(URL_, {
+      retry: { attempts: 2, baseDelay: 7, maxDelay: 100, jitter: 'none' },
+      onRetry: ({ delay }) => delays.push(delay),
+    });
+    assert.deepEqual(delays, [7]); // computed backoff, not 0
+    assert.equal(calls.length, 2);
   });
 
   it('honors Retry-After on 429/503, capped by maxDelay', async () => {
@@ -259,6 +321,39 @@ describe('timeouts and aborts', () => {
       },
     );
     assert.equal(calls.length, 1);
+  });
+
+  it('a timeout while the body downloads is retryable and marked isTimeout (not "Invalid response")', async () => {
+    // A response whose body stalls forever until the signal aborts (errors the stream then).
+    const stalled = (init?: RequestInit): Response => {
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+        },
+      });
+      init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason), { once: true });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+
+    let n = 0;
+    install(async (_input, init) => (++n === 1 ? stalled(init) : json({ ok: true })));
+    const data = await typedFetch<{ ok: boolean }>(URL_, {
+      timeout: 20,
+      retry: { attempts: 2, baseDelay: 1, maxDelay: 5, jitter: 'none' },
+    });
+    assert.deepEqual(data, { ok: true });
+    assert.equal(calls.length, 2);
+
+    install(async (_input, init) => stalled(init));
+    await assert.rejects(typedFetch(URL_, { timeout: 15, retry: { attempts: 1 } }), (err: unknown) => {
+      assert.ok(err instanceof FetchError);
+      const e = err as FetchError;
+      assert.equal(e.isTimeout, true);
+      assert.equal(e.status, 200);
+      assert.equal(causeOf(e).name, 'TimeoutError');
+      return true;
+    });
   });
 
   it('totalTimeout bounds all attempts and sleeps, surfacing as a timeout', async () => {
@@ -416,6 +511,35 @@ describe('createFetch client', () => {
     assert.equal(list.length, 2);
     assert.equal(calls[0]?.init?.method, 'GET');
     assert.equal(calls[0]?.url, 'https://api.example.com/items?page=2');
+  });
+
+  it('delete/head/options helpers exist and call with the right methods', async () => {
+    install(async () => json({}));
+    const api = createFetch({ baseURL: 'https://api.example.com' });
+    await api.delete('/a');
+    await api.head('/b');
+    await api.options('/c');
+    assert.deepEqual(
+      calls.map((c) => c.init?.method),
+      ['DELETE', 'HEAD', 'OPTIONS'],
+    );
+  });
+
+  it('a Request input body is buffered and replayed (no duplex error, retryable)', async () => {
+    install(async () => json({ ok: true }));
+    const req = new Request(URL_, { method: 'POST', body: 'hi' });
+    await typedFetch(req);
+    assert.equal(calls[0]?.init?.method, 'POST');
+    const sent = calls[0]?.init?.body;
+    assert.ok(sent instanceof ArrayBuffer);
+    assert.equal(new TextDecoder().decode(sent), 'hi');
+  });
+
+  it('absolute URLs work even when baseURL is relative', async () => {
+    install(async () => json({ ok: true }));
+    const api = createFetch({ baseURL: '/api' });
+    await api.get('https://other.example.com/x');
+    assert.equal(calls[0]?.url, 'https://other.example.com/x');
   });
 
   it('absolute URLs ignore baseURL; relative URLs without baseURL stay relative', async () => {

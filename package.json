@@ -1,7 +1,7 @@
 {
   "name": "typed-fetch-retry",
   "version": "0.1.0",
-  "description": "Type-safe fetch wrapper with exponential-backoff retries, jitter, per-attempt timeouts and structured errors. Zero dependencies, <2KB gzipped.",
+  "description": "Type-safe fetch wrapper with exponential-backoff retries, jitter, per-attempt timeouts and structured errors. Zero dependencies, ~2.2KB gzipped.",
   "keywords": [
     "fetch",
     "retry",

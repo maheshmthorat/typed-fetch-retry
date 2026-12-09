@@ -8,7 +8,7 @@
 A type-safe wrapper over native `fetch` with exponential-backoff retries, jitter,
 per-attempt and total timeouts, automatic JSON handling, and structured errors.
 Zero dependencies — only standard Web APIs (`fetch`, `AbortController`,
-`AbortSignal.any`, `URLSearchParams`) — and under 2 KB minified + gzipped.
+`AbortSignal.any`, `URLSearchParams`) — and only ≈2.2 KB minified + gzipped.
 
 Runs identically in Node.js 20+, Bun, Deno, Cloudflare Workers, and modern browsers.
 
@@ -61,7 +61,7 @@ const created = await api.post<User, { email: string }>('/users', {
 
 - **Retries with exponential backoff + jitter** — and automatic `Retry-After` handling (delta-seconds or HTTP-date, capped by `maxDelay`) on `429`/`503`.
 - **Composable timeouts** — a per-attempt `timeout` plus an overall `totalTimeout` across all attempts and sleeps. Your `options.signal` is merged cleanly via `AbortSignal.any` (with a listener fallback everywhere else). Timeouts are distinguishable from caller aborts: `error.isTimeout` / `cause.name === 'TimeoutError'` vs `'AbortError'`.
-- **Smart retry eligibility** — by default: statuses `[408, 425, 429, 500, 502, 503, 504]`, idempotent methods only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`), plus transient network errors and timeouts. Never retries when your signal is aborted.
+- **Smart retry eligibility** — by default: statuses `[408, 425, 429, 500, 502, 503, 504]`, idempotent methods only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`), plus transient network errors (`TypeError`, as fetch rejects with per spec — programming errors from a custom fetch fail fast) and timeouts, including timeouts that fire while the response body downloads. Never retries when your signal is aborted, and never retries single-use stream bodies.
 - **Automatic bodies** — plain objects/arrays are JSON-stringified with `Content-Type: application/json` (unless already set); `string`, `FormData`, `URLSearchParams`, `Blob`, `ArrayBuffer`, `ReadableStream` pass through untouched.
 - **Typed responses** — `parseAs: 'json'` (default, `undefined` on `204`/empty bodies), `'text' | 'blob' | 'arrayBuffer' | 'raw'`.
 - **Structured errors** — every failure is a `FetchError` (see below).
@@ -164,14 +164,15 @@ await typedFetch('https://api.example.com/jobs', {
 
 ## Notes
 
-- **Stream bodies are single-use.** If `body` is a `ReadableStream`, a retry will
-  attempt to reuse an already-consumed stream. For retryable uploads, buffer the
-  body first (`Blob`/`ArrayBuffer`/string) or set `attempts: 1`.
+- **Stream bodies are single-use, so they are never retried.** If `body` is a
+  `ReadableStream`, `attempts` is forced to `1` (a retry would fail with "body
+  locked" and mask the real error) and `duplex: 'half'` is set automatically for
+  Node. For retryable uploads, buffer the body first (`Blob`/`ArrayBuffer`/string).
 - A `Request` input contributes its URL, method and headers. Its body, when present
-  and not overridden via `body`, is forwarded on the first attempt only — prefer the
-  `body` option for retryable requests.
-- Methods without dedicated helpers (`DELETE`, `HEAD`, `OPTIONS`, custom verbs) go
-  through `api.request(url, { method: 'DELETE' })` or standalone `typedFetch`.
+  and not overridden via `body`, is buffered once via `clone()` and replayed on
+  retries.
+- Custom verbs without helpers go through `api.request(url, { method: 'PROPFIND' })`
+  or standalone `typedFetch`.
 - Auto-JSON detection uses `body.constructor === Object` (plus arrays), so bodies
   created with `Object.create(null)` are passed through to fetch untouched — wrap
   them in a plain `{ ...body }` if you need serialization.
@@ -184,7 +185,7 @@ await typedFetch('https://api.example.com/jobs', {
 ```sh
 npm install
 npm test       # build + type-check + node:test suite (mocked fetch)
-npm run size   # verify the < 2KB minified+gzipped budget
+npm run size   # verify against the minified+gzipped bundle-size budget
 npm run build  # tsup → dist/index.js (ESM), dist/index.cjs (CJS), .d.ts
 ```
 

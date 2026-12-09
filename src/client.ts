@@ -35,7 +35,12 @@ async function execute<T>(
   const baseURL = defaults.baseURL;
   const rawUrl =
     baseURL !== undefined && !absolute ? `${baseURL.replace(/\/+$/, '')}/${rawInput.replace(/^\/+/, '')}` : rawInput;
-  const urlObj = new URL(rawUrl, absolute ? baseURL : 'http://x.invalid');
+  // Only an absolute baseURL may be passed to the URL constructor — a relative one ('/api')
+  // makes it throw even for absolute inputs. Relative URLs use the dummy origin instead.
+  const urlObj = new URL(
+    rawUrl,
+    absolute ? (baseURL?.includes('://') ? baseURL : undefined) : 'http://x.invalid',
+  );
   if (query) {
     for (const [key, value] of Object.entries(query)) {
       if (value !== null && value !== undefined) urlObj.searchParams.set(key, String(value));
@@ -72,10 +77,15 @@ async function execute<T>(
     extra?: { status?: number; statusText?: string; data?: unknown; response?: Response; isTimeout?: boolean },
   ): FetchError<unknown> => new FetchError({ message, url, method, attempt, cause, ...extra });
 
-  // Body: per-request wins; a `Request` input's own body is forwarded (first attempt only — streams are single-use).
+  // Body: per-request wins. A `Request` input's own body is buffered once via clone() so it
+  // can be replayed on retries (and never hits Node's stream-body `duplex` requirement).
   // Plain objects/arrays get JSON-serialized; everything else (FormData, Blob, ...) passes through.
   let body: unknown = merged.body;
-  if (body === undefined && isRequest) body = input.body;
+  if (body === undefined && isRequest && input.body) body = await input.clone().arrayBuffer();
+  // Streams are single-use: never retry them (a retry would fail with "body locked" and mask
+  // the real error), and Node requires `duplex` for stream bodies (set in the fetch init below).
+  const isStream = body instanceof ReadableStream;
+  if (isStream) retry.attempts = 1;
   let requestBody: BodyInit | undefined;
   if (body !== null && body !== undefined) {
     if (Array.isArray(body) || (body as { constructor?: unknown }).constructor === Object) {
@@ -111,7 +121,8 @@ async function execute<T>(
         headers,
         signal,
         body: requestBody,
-      } as RequestInit);
+        ...(isStream ? { duplex: 'half' } : {}),
+      } as unknown as RequestInit);
       if (response.ok) {
         try {
           if (parseAs === 'raw') return response as T;
@@ -123,9 +134,13 @@ async function execute<T>(
           // Remaining modes ('text' | 'blob' | 'arrayBuffer') match Response method names.
           return (await response[parseAs]()) as T;
         } catch (caught) {
-          throw err(attempt, 'Invalid response', caught, {
+          // A failure while downloading/parsing the body that was caused by the timeout or
+          // the caller's abort is NOT a parse failure: mark it so the outer catch can retry
+          // it (timeout) or surface it as an abort instead of "Invalid response".
+          const isTimeout = timedOut();
+          throw err(attempt, isTimeout ? 'Timed out' : external?.aborted ? 'Aborted' : 'Invalid response', caught, {
             status: response.status,
-            response,
+            isTimeout,
           });
         }
       }
@@ -141,30 +156,39 @@ async function execute<T>(
       if (response.status === 429 || response.status === 503) {
         retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
       }
-      error = err(attempt, `HTTP ${response.status}`, undefined, {
-        status: response.status,
-        statusText: response.statusText,
-        data,
-        response,
-      });
+      // A timeout/abort while downloading the error body supersedes the HTTP status error.
+      error = timedOut()
+        ? err(attempt, 'Timed out', signal?.reason, { isTimeout: true, status: response.status })
+        : external?.aborted
+          ? err(attempt, 'Aborted', external.reason, { status: response.status })
+          : err(attempt, `HTTP ${response.status}`, undefined, {
+              status: response.status,
+              statusText: response.statusText,
+              data,
+              response,
+            });
     } catch (caught) {
-      if (caught instanceof FetchError) throw caught; // response parse failure: never retried
-      const isTimeout = timedOut();
-      error = err(attempt, isTimeout ? 'Timed out' : 'Request failed', caught, { isTimeout });
+      // Genuine parse failures (not timeout/abort) are never retried.
+      const fetchError = caught instanceof FetchError ? caught : undefined;
+      if (fetchError && !fetchError.isTimeout && !external?.aborted) throw fetchError;
+      const isTimeout = fetchError ? fetchError.isTimeout : timedOut();
+      error = fetchError ?? err(attempt, isTimeout ? 'Timed out' : 'Request failed', caught, { isTimeout });
     } finally {
       cleanup();
     }
     if (attempt >= retry.attempts || external?.aborted) break;
 
     const ctx = { attempt, error, response: error.response };
-    // Default eligibility: retryable method AND (timeout, network failure, or retryable status).
-    // Caller aborts were already filtered out above.
+    // Default eligibility: retryable method AND (timeout, transient network failure, or
+    // retryable status). Only `TypeError`s count as network failures (that is what fetch
+    // rejects with per spec) — programming errors inside a custom fetch fail fast instead
+    // of being retried. Caller aborts were already filtered out above.
     const retryable =
       retry.shouldRetry !== undefined
         ? await retry.shouldRetry(ctx)
         : (retry.retryMethods ?? RETRY_METHODS).some((m) => m.toUpperCase() === method) &&
           (error.isTimeout ||
-            error.status === 0 ||
+            (error.status === 0 && error.cause instanceof TypeError) ||
             (retry.retryStatus ?? RETRY_STATUSES).includes(error.status));
     if (!retryable) break;
 
@@ -225,8 +249,11 @@ export function createFetch(defaults: ClientOptions = {}): TypedFetchClient {
   return {
     request: (input, options) => execute(defaults, input, options ?? {}),
     get: withMethod('GET'),
+    head: withMethod('HEAD'),
+    options: withMethod('OPTIONS'),
     post: withMethod('POST'),
     put: withMethod('PUT'),
     patch: withMethod('PATCH'),
+    delete: withMethod('DELETE'),
   } as TypedFetchClient;
 }

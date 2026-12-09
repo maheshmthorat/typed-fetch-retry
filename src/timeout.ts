@@ -52,7 +52,7 @@ export function combineSignal(timeoutMs: number | undefined, external: AbortSign
   }
 
   const cleanup = (): void => {
-    if (timer !== undefined) clearTimeout(timer);
+    clearTimeout(timer); // no-op when no timer was set
     removeForwardListeners?.();
   };
   return [signal, () => timedOut, cleanup];

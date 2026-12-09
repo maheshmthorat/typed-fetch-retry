@@ -1,6 +1,6 @@
 import { defineConfig } from 'tsup';
 
-// Library: ESM + CJS with bundled type declarations, minified to hold the <2KB gzip budget.
+// Library: ESM + CJS with bundled type declarations, minified to hold the bundle-size budget.
 // `npm run build` empties dist/ first; tsup writes into it.
 export default defineConfig({
   entry: { index: 'src/index.ts' },

@@ -57,7 +57,9 @@ export interface RequestOptions<Body = unknown> extends Omit<RequestInit, 'body'
   /**
    * Request body. Plain objects/arrays are `JSON.stringify`-ed with
    * `Content-Type: application/json` (unless already set); `string`, `FormData`,
-   * `URLSearchParams`, `Blob`, `ArrayBuffer` and `ReadableStream` pass through untouched.
+   * `URLSearchParams`, `Blob` and `ArrayBuffer` pass through untouched.
+   * A `ReadableStream` body is sent with `duplex: 'half'` (Node requirement) and is
+   * never retried (`attempts` forced to 1), since streams are single-use.
    */
   body?: Body | BodyInit | null;
   /** Appended to the URL via `URLSearchParams`; `null`/`undefined` values are skipped. */
@@ -100,7 +102,10 @@ export interface TypedFetchClient {
     options?: RequestOptions<unknown> & { parseAs?: P },
   ): Promise<ParseResult<T, P>>;
   get<T = unknown>(input: string | URL | Request, options?: Omit<RequestOptions, 'body' | 'method'>): Promise<T>;
+  head<T = unknown>(input: string | URL | Request, options?: Omit<RequestOptions, 'body' | 'method'>): Promise<T>;
+  options<T = unknown>(input: string | URL | Request, options?: Omit<RequestOptions, 'body' | 'method'>): Promise<T>;
   post<T = unknown, B = unknown>(input: string | URL | Request, options?: RequestOptions<B>): Promise<T>;
   put<T = unknown, B = unknown>(input: string | URL | Request, options?: RequestOptions<B>): Promise<T>;
   patch<T = unknown, B = unknown>(input: string | URL | Request, options?: RequestOptions<B>): Promise<T>;
+  delete<T = unknown>(input: string | URL | Request, options?: RequestOptions<unknown>): Promise<T>;
 }
